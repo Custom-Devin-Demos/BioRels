@@ -24,6 +24,14 @@ export SINGULARITY_BIND=$SGE_ROOT,/[Add here, separated by comma path to the dir
 
 ##############################################
 
+################ NEXTFLOW / AWS BATCH ################
+#export AWS_REGION=us-east-1
+#export AWS_BATCH_QUEUE=biorels-queue
+#export EC2_INSTANCE_TYPE=m5.large
+#export AWS_BATCH_JOB_ROLE=arn:aws:iam::account:role/BioRelsBatchJobRole
+#export NEXTFLOW_WORK_DIR=s3://biorels-bucket/work
+##############################################
+
 
 ################ PROXY ################
 
