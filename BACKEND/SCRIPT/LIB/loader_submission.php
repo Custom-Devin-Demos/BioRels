@@ -141,6 +141,80 @@ function submit_biorels_job($JOB_ID)
 		}
 	
 	}
+	else if ($GLB_VAR['MONITOR_TYPE']=='NEXTFLOW')
+	{
+		/// Nextflow execution mode for AWS Batch
+		/// Single jobs are submitted as individual Nextflow processes
+		/// Batch jobs are submitted as Nextflow workflows with parallel tasks
+		if ($JOB_INFO['RUNTIME']=='S')
+		{
+			/// Generate Nextflow workflow file for single job
+			$NF_WORK_DIR = isset($_ENV['NEXTFLOW_WORK_DIR']) ? $_ENV['NEXTFLOW_WORK_DIR'] : $TG_DIR.'/NEXTFLOW_WORK';
+			if (!is_dir($NF_WORK_DIR) && !mkdir($NF_WORK_DIR, 0755, true)) {
+				failProcess($JOB_ID."_SUBMIT_NF_001", "Unable to create Nextflow work directory ".$NF_WORK_DIR);
+			}
+			
+			$NF_FILE = $NF_WORK_DIR.'/'.$JOB_INFO['NAME'].'.nf';
+			$NF_LOG_DIR = $TG_DIR.'/BACKEND/LOG/NEXTFLOW_LOG';
+			if (!is_dir($NF_LOG_DIR) && !mkdir($NF_LOG_DIR, 0755, true)) {
+				failProcess($JOB_ID."_SUBMIT_NF_002", "Unable to create Nextflow log directory");
+			}
+			
+			/// Build memory parameter for AWS Batch if specified
+			$MEMORY_PARAM = '';
+			if ($JOB_INFO['MEM'] != -1) {
+				$MEMORY_PARAM = "memory = '".$JOB_INFO['MEM']." MB'";
+			}
+			
+			/// Generate Nextflow workflow file
+			$NF_CONTENT = "#!/usr/bin/env nextflow\n\n";
+			$NF_CONTENT .= "process ".$GLB_VAR['JOB_PREFIX']."_".$JOB_ID." {\n";
+			if ($MEMORY_PARAM != '') {
+				$NF_CONTENT .= "    ".$MEMORY_PARAM."\n";
+			}
+			$NF_CONTENT .= "    script:\n";
+			$NF_CONTENT .= "    \"\"\"\n";
+			$NF_CONTENT .= "    sh ".$FPATH."\n";
+			$NF_CONTENT .= "    \"\"\"\n";
+			$NF_CONTENT .= "}\n\n";
+			$NF_CONTENT .= "workflow {\n";
+			$NF_CONTENT .= "    ".$GLB_VAR['JOB_PREFIX']."_".$JOB_ID."()\n";
+			$NF_CONTENT .= "}\n";
+			
+			file_put_contents($NF_FILE, $NF_CONTENT);
+			
+			/// Submit Nextflow workflow
+			$outfile = $NF_LOG_DIR.'/NF_'.$JOB_ID.'_'.date("Y_m_d_H_i_s").'.log';
+			$command = sprintf("nextflow run %s -with-report %s > %s 2>&1 & echo $!", 
+				$NF_FILE, 
+				$NF_LOG_DIR.'/NF_'.$JOB_ID.'_'.date("Y_m_d_H_i_s").'.html',
+				$outfile);
+			
+			$arr = array();
+			exec($command, $arr);
+			$PID = $arr[0];
+			
+			/// Get full PID for tracking
+			$c = 'ps -A -o "lstart " -o "|%p"';
+			exec($c, $tmp);
+			$FULL_PID = '';
+			foreach ($tmp as $V) {
+				$test = explode("|", $V);
+				if ($test[1] != $PID) continue;
+				$FULL_PID = str_replace(" ", "|", trim($V));
+			}
+			$STR_LOG .= "\t=> NEXTFLOW: ".$FULL_PID."\n";
+			
+			if ($FULL_PID == '') failProcess($JOB_ID."_SUBMIT_NF_003", "Unable to submit Nextflow job");
+			$GLB_RUN_JOBS[$FULL_PID] = $JOB_ID;
+		}
+		else
+		{
+			/// Batch job - submit via submit_batch which handles Nextflow workflow generation
+			$job_array_pid = submit_batch($JOB_ID, $JOB_INFO);
+			$GLB_RUN_JOBS[$job_array_pid] = $JOB_ID;
+		}
+	}
 	// else if ($GLB_VAR['MONITOR_TYPE']=='YOUR_CLUSTERING_TOOL')
 	// {
 	// 	/// YOUR CODE HERE
@@ -297,6 +371,81 @@ function submit_batch($JOB_ID,$JOB_INFO)
 		}
 		fclose($fp);
 	}
+	else if ($GLB_VAR['MONITOR_TYPE']=='NEXTFLOW')
+	{
+		/// Nextflow batch job submission
+		/// Generate a Nextflow workflow with parallel processes for each job in the array
+		$NF_WORK_DIR = isset($_ENV['NEXTFLOW_WORK_DIR']) ? $_ENV['NEXTFLOW_WORK_DIR'] : $TG_DIR.'/NEXTFLOW_WORK';
+		if (!is_dir($NF_WORK_DIR) && !mkdir($NF_WORK_DIR, 0755, true)) {
+			failProcess($JOB_ID."_SUBMIT_BATCH_NF_001", "Unable to create Nextflow work directory", $PROCESS_CONTROL_JOB);
+		}
+		
+		$NF_FILE = $W_DIR.'/workflow.nf';
+		$NF_LOG_DIR = $TG_DIR.'/BACKEND/LOG/NEXTFLOW_LOG';
+		if (!is_dir($NF_LOG_DIR) && !mkdir($NF_LOG_DIR, 0755, true)) {
+			failProcess($JOB_ID."_SUBMIT_BATCH_NF_002", "Unable to create Nextflow log directory", $PROCESS_CONTROL_JOB);
+		}
+		
+		/// Build memory parameter for AWS Batch if specified
+		$MEMORY_PARAM = '';
+		if (isset($JOB_INFO['MEM']) && $JOB_INFO['MEM'] != -1) {
+			$MEMORY_PARAM = "memory = '".$JOB_INFO['MEM']." MB'";
+		}
+		
+		/// Generate Nextflow workflow file that reads from master.sh
+		$NF_CONTENT = "#!/usr/bin/env nextflow\n\n";
+		$NF_CONTENT .= "// Workflow generated for BioRels job: ".$JOB_NAME."\n";
+		$NF_CONTENT .= "// Number of parallel tasks: ".$LC."\n\n";
+		$NF_CONTENT .= "params.master_file = '".$ALL_FILE."'\n";
+		$NF_CONTENT .= "params.work_dir = '".$W_DIR."'\n\n";
+		$NF_CONTENT .= "Channel\n";
+		$NF_CONTENT .= "    .fromPath(params.master_file)\n";
+		$NF_CONTENT .= "    .splitText()\n";
+		$NF_CONTENT .= "    .map { it.trim() }\n";
+		$NF_CONTENT .= "    .filter { it != '' }\n";
+		$NF_CONTENT .= "    .set { job_scripts }\n\n";
+		$NF_CONTENT .= "process ".$GLB_VAR['JOB_PREFIX']."_".$JOB_ID."_task {\n";
+		if ($MEMORY_PARAM != '') {
+			$NF_CONTENT .= "    ".$MEMORY_PARAM."\n";
+		}
+		$NF_CONTENT .= "    input:\n";
+		$NF_CONTENT .= "    val script_path\n\n";
+		$NF_CONTENT .= "    script:\n";
+		$NF_CONTENT .= "    \"\"\"\n";
+		$NF_CONTENT .= "    sh \${script_path}\n";
+		$NF_CONTENT .= "    \"\"\"\n";
+		$NF_CONTENT .= "}\n\n";
+		$NF_CONTENT .= "workflow {\n";
+		$NF_CONTENT .= "    ".$GLB_VAR['JOB_PREFIX']."_".$JOB_ID."_task(job_scripts)\n";
+		$NF_CONTENT .= "}\n";
+		
+		file_put_contents($NF_FILE, $NF_CONTENT);
+		
+		/// Submit Nextflow workflow
+		$outfile = $NF_LOG_DIR.'/NF_BATCH_'.$JOB_ID.'_'.date("Y_m_d_H_i_s").'.log';
+		$command = sprintf("nextflow run %s -work-dir %s -with-report %s > %s 2>&1 & echo $!", 
+			$NF_FILE,
+			$NF_WORK_DIR,
+			$NF_LOG_DIR.'/NF_BATCH_'.$JOB_ID.'_'.date("Y_m_d_H_i_s").'.html',
+			$outfile);
+		
+		$arr = array();
+		exec($command, $arr);
+		$PID = $arr[0];
+		
+		/// Get full PID for tracking
+		$c = 'ps -A -o "lstart " -o "|%p"';
+		exec($c, $tmp);
+		$FULL_PID = '';
+		foreach ($tmp as $V) {
+			$test = explode("|", $V);
+			if ($test[1] != $PID) continue;
+			$FULL_PID = str_replace(" ", "|", trim($V));
+		}
+		
+		if ($FULL_PID == '') failProcess($JOB_ID."_SUBMIT_BATCH_NF_003", "Unable to submit Nextflow batch job", $PROCESS_CONTROL_JOB);
+		return $FULL_PID;
+	}
 	else if ($GLB_VAR['MONITOR_TYPE']=='YOUR_CLUSTERING_TOOL')
 	{
 		/// execute your job array and retrieve the job id ($JOB_ARRAY_ID)
@@ -364,6 +513,19 @@ function monitor_running_jobs()
 		}
 		
 	
+	}
+	else if ($GLB_VAR['MONITOR_TYPE']=='NEXTFLOW')
+	{
+		/// Nextflow job monitoring
+		/// Uses process monitoring similar to SINGLE mode since Nextflow runs as a local process
+		/// The Nextflow process manages the AWS Batch submissions internally
+		$c = 'ps -A -o "lstart " -o "|%p"';
+		exec($c, $tmp);
+		$val = array();
+		foreach ($tmp as $V) {
+			$tab = str_replace(" ", "|", trim($V));
+			$val[] = $tab;
+		}
 	}
 	/*
 	else if ($GLB_VAR['MONITOR_TYPE']=='YOUR_CLUSTERING_TOOL')
@@ -608,6 +770,66 @@ function prepare_batch($COMMANDS,$W_DIR)
 			fclose($fp);
 		}
 		
+	}
+	else if ($GLB_VAR['MONITOR_TYPE']=='NEXTFLOW')
+	{
+		/// Nextflow batch job preparation
+		/// Generate individual job scripts and a Nextflow workflow file
+		/// The workflow will be submitted by submit_batch()
+		
+		/// Find setenv file for environment setup
+		if (!isset($GLB_VAR['SCRIPT_DIR'])) 												failProcess($JOB_ID."_PREPARE_BATCH_NF_001",'SCRIPT_DIR not set ');
+		$SCRIPT_DIR=$TG_DIR.'/'.$GLB_VAR['SCRIPT_DIR'];if (!is_dir($SCRIPT_DIR))			failProcess($JOB_ID."_PREPARE_BATCH_NF_002",'SCRIPT_DIR not found ');
+		$SETENV=$SCRIPT_DIR.'/SHELL/setenv.sh'; 		if (!checkFileExist($SETENV))		failProcess($JOB_ID."_PREPARE_BATCH_NF_003",'Setenv file not found ');
+		
+		foreach ($COMMANDS as $JOB_NUM=>$JOB_COMMANDS)
+		{
+			$JOB_NAME="jobs/job_".$JOB_NUM.".sh";
+			$fp=fopen($JOB_NAME,"w");if(!$fp)												failProcess($JOB_ID."_PREPARE_BATCH_NF_004",'Unable to open jobs/job_'.$JOB_NUM.'.sh');
+			
+			/// Add the script path to master script (used by Nextflow workflow)
+			fputs($fpA,"sh ".$W_DIR.'/'.$JOB_NAME."\n");
+
+			/// Add the script to the job
+			fputs($fp,'#!/bin/sh'."\n");
+			/// Add the environment script
+			fputs($fp,"source ".$SETENV."\n");
+
+			/// Add the command to run the script
+			fputs($fp,'cd '.$W_DIR."\n");
+			fputs($fp,implode ("\n",$JOB_COMMANDS)."\n");
+			/// Retrieve the job status and save it to a file for post-processing
+			fputs($fp,'echo $? > '.$W_DIR.'/jobs/status_'.$JOB_NUM."\n");
+			fclose($fp);
+		}
+		
+		/// Also generate a Nextflow config file for AWS Batch if environment variables are set
+		$NF_CONFIG = $W_DIR.'/nextflow.config';
+		$CONFIG_CONTENT = "// Nextflow configuration for BioRels AWS Batch execution\n\n";
+		
+		$AWS_REGION = isset($_ENV['AWS_REGION']) ? $_ENV['AWS_REGION'] : 'us-east-1';
+		$AWS_BATCH_QUEUE = isset($_ENV['AWS_BATCH_QUEUE']) ? $_ENV['AWS_BATCH_QUEUE'] : '';
+		$AWS_BATCH_JOB_ROLE = isset($_ENV['AWS_BATCH_JOB_ROLE']) ? $_ENV['AWS_BATCH_JOB_ROLE'] : '';
+		
+		if ($AWS_BATCH_QUEUE != '') {
+			$CONFIG_CONTENT .= "process {\n";
+			$CONFIG_CONTENT .= "    executor = 'awsbatch'\n";
+			$CONFIG_CONTENT .= "    queue = '".$AWS_BATCH_QUEUE."'\n";
+			if ($AWS_BATCH_JOB_ROLE != '') {
+				$CONFIG_CONTENT .= "    jobRole = '".$AWS_BATCH_JOB_ROLE."'\n";
+			}
+			$CONFIG_CONTENT .= "}\n\n";
+			$CONFIG_CONTENT .= "aws {\n";
+			$CONFIG_CONTENT .= "    region = '".$AWS_REGION."'\n";
+			$CONFIG_CONTENT .= "}\n";
+		} else {
+			$CONFIG_CONTENT .= "// AWS Batch not configured - using local executor\n";
+			$CONFIG_CONTENT .= "process {\n";
+			$CONFIG_CONTENT .= "    executor = 'local'\n";
+			$CONFIG_CONTENT .= "}\n";
+		}
+		
+		file_put_contents($NF_CONFIG, $CONFIG_CONTENT);
 	}
 	// else if ($GLB_VAR['MONITOR_TYPE']=='YOUR_CLUSTERING_TOOL')
 	// {

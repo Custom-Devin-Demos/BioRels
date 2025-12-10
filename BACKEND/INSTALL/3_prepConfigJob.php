@@ -395,6 +395,20 @@ $VAL= str_replace("\n","",fgets(STDIN));
 if (strlen($VAL)>5) die('Prefix too long');
 $GLOBAL_OPTIONS['JOB_PREFIX']=$VAL;
 
+echo "Please select execution mode: SINGLE, SGE_CLUSTER, or NEXTFLOW\n";
+echo "  SINGLE      - For local machine only (sequential execution)\n";
+echo "  SGE_CLUSTER - For Sun Grid Engine cluster use\n";
+echo "  NEXTFLOW    - For AWS Batch via Nextflow workflows\n";
+echo "Your choice: ";
+$VAL= strtoupper(str_replace("\n","",fgets(STDIN)));
+if (!in_array($VAL, array('SINGLE', 'SGE_CLUSTER', 'NEXTFLOW'))) die('Invalid execution mode. Must be SINGLE, SGE_CLUSTER, or NEXTFLOW');
+$GLOBAL_OPTIONS['MONITOR_TYPE']=$VAL;
+if ($VAL=='NEXTFLOW')
+{
+    echo "Note: For NEXTFLOW mode, ensure AWS credentials and Nextflow are configured.\n";
+    echo "See BACKEND/SCRIPT/SHELL/setenv.sh for AWS Batch configuration variables.\n";
+}
+
 
 
     if (isset($LIST_RESOURCES['CHEMBL']))
